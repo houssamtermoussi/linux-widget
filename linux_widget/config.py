@@ -39,9 +39,13 @@ def _default_widgets() -> dict[str, WidgetConfig]:
 
 @dataclass
 class Config:
-    transparency: float = 0.32
+    # 1.0 = fond du widget entièrement transparent (alpha 0).
+    # Le texte, les icônes et les graphiques ne passent pas par cette valeur.
+    transparency: float = 1.0
     color: str = DEFAULT_COLOR
-    always_on_top: bool = True
+    # Les fenêtres ne restent plus au-dessus des autres. Le champ reste pour
+    # les anciens fichiers, mais il est toujours enregistré à False.
+    always_on_top: bool = False
     disk: str = "/"
     widgets: dict[str, WidgetConfig] = field(default_factory=_default_widgets)
     # Ancien panneau unique : sert seulement à poser la colonne au même endroit.
@@ -102,17 +106,18 @@ def load_config() -> Config:
     if not isinstance(data, dict):
         return cfg
 
-    if "transparency" in data:
+    # Anciens fichiers : transparence bornée à 8–75 %, donc un voile restait.
+    # Sans le drapeau, le fond repart à 100 % transparent (alpha 0).
+    if data.get("transparent_background") is True and "transparency" in data:
         try:
             cfg.transparency = float(data["transparency"])
         except (TypeError, ValueError):
             pass
-    cfg.transparency = min(0.75, max(0.08, cfg.transparency))
+    cfg.transparency = min(1.0, max(0.0, cfg.transparency))
+    cfg.always_on_top = False
 
     if isinstance(data.get("color"), str):
         cfg.color = normalize_color(data["color"])
-    if "always_on_top" in data:
-        cfg.always_on_top = bool(data["always_on_top"])
     disk = data.get("disk")
     if isinstance(disk, str) and disk.startswith("/"):
         cfg.disk = disk
@@ -131,8 +136,10 @@ def load_config() -> Config:
 def save_config(cfg: Config) -> None:
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    cfg.always_on_top = False
     payload = {
         "transparency": cfg.transparency,
+        "transparent_background": True,
         "color": cfg.color,
         "always_on_top": cfg.always_on_top,
         "disk": cfg.disk,

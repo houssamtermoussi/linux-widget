@@ -4,7 +4,7 @@ import sys
 # Sinon la classe de fenêtre devient « __main__.py ».
 sys.argv[0] = "linux-widget"
 
-# GNOME Wayland ignore souvent la transparence et « toujours au-dessus ».
+# GNOME Wayland ignore souvent la transparence et l'empilement (dessous).
 # XWayland (DISPLAY) les gère. LINUX_WIDGET_BACKEND=wayland pour forcer l'autre.
 if os.environ.get("LINUX_WIDGET_BACKEND"):
     os.environ["GDK_BACKEND"] = os.environ["LINUX_WIDGET_BACKEND"]

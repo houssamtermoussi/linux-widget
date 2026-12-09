@@ -109,7 +109,8 @@ def render_widget(
     show_controls: bool,
 ) -> Chrome:
     frame = chrome_for(width, height)
-    _shadow(cr, frame.body, _RADIUS)
+    if theme.alpha > 0.001:
+        _shadow(cr, frame.body, _RADIUS)
     _panel(cr, frame.body, theme, _RADIUS)
     if snap is None:
         _text(
@@ -299,6 +300,9 @@ def _shadow(cr: cairo.Context, rect: Rect, radius: float) -> None:
 
 
 def _panel(cr: cairo.Context, rect: Rect, theme: Theme, radius: float) -> None:
+    # alpha 0 : aucun fond et aucun cadre. Le contenu est dessiné à part.
+    if theme.alpha <= 0.001:
+        return
     tint = 0.11
     base = (0.055, 0.062, 0.085)
     rgb = tuple(channel * (1 - tint) + accent * tint for channel, accent in zip(base, theme.accent))
@@ -315,11 +319,6 @@ def _panel(cr: cairo.Context, rect: Rect, theme: Theme, radius: float) -> None:
     cr.set_source(sheen)
     cr.paint()
     cr.restore()
-
-    _rounded(cr, rect, radius)
-    cr.set_source_rgba(1, 1, 1, 0.14)
-    cr.set_line_width(1)
-    cr.stroke()
 
 
 def _button(cr: cairo.Context, rect: Rect, kind: str, hot: bool) -> None:

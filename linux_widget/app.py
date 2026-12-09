@@ -35,13 +35,18 @@ _ICON = Path(__file__).resolve().parent / "icons" / "linux-widget.png"
 _PROVIDER: Gtk.CssProvider | None = None
 
 _CSS = b"""
+window#linux-widget,
 #linux-widget,
 #linux-widget drawingarea,
 #canvas {
     background: none;
     background-color: rgba(0, 0, 0, 0);
+    background-image: none;
     box-shadow: none;
     border: none;
+    border-width: 0;
+    outline: none;
+    outline-width: 0;
 }
 """
 
@@ -52,7 +57,7 @@ def _luminance(color: str) -> float:
 
 
 class DesktopWidget(Gtk.Window):
-    """Une jauge, toute seule, sans barre de titre."""
+    """Une jauge sur le bureau : sans cadre, fond transparent, sous les autres fenêtres."""
 
     def __init__(self, host: Host, kind: str) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
@@ -61,15 +66,16 @@ class DesktopWidget(Gtk.Window):
         self._placing = False
         self._drag_origin: tuple[float, float] | None = None
         self._restore_tries = 0
-        self._sync = False
         label = dict(WIDGETS)[kind]
 
         self.set_title(label)
         self.set_name("linux-widget")
+        self.set_type_hint(Gdk.WindowTypeHint.NORMAL)
         self.set_decorated(False)
         self.set_deletable(False)
         self.set_resizable(False)
         self.set_app_paintable(True)
+        self.set_border_width(0)
         self.set_accept_focus(False)
         self.set_focus_on_map(False)
         self.set_skip_taskbar_hint(True)
@@ -120,25 +126,31 @@ class DesktopWidget(Gtk.Window):
             self.set_visual(visual)
 
     def _on_realize(self, *_args) -> None:
+        self._on_screen()
         self.apply_hints()
         self._place()
         self._set_cursor("grab")
 
     def apply_hints(self) -> None:
+        self.set_decorated(False)
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
+        # Toutes les vues, mais pas au-dessus : stick ne change pas l'empilement.
         self.stick()
         self.set_urgency_hint(False)
+        self._clear_window_chrome()
         self.apply_layer()
 
-    def apply_layer(self) -> None:
-        above = self.host.cfg.always_on_top
-        if above:
-            self.set_keep_below(False)
-            self.set_keep_above(True)
-        else:
-            self.set_keep_above(False)
-            self.set_keep_below(True)
+    def apply_layer(self) -> bool:
+        # Sous les fenêtres normales, posé sur le bureau. Jamais « toujours au-dessus ».
+        self.set_keep_above(False)
+        self.set_keep_below(True)
+        return False
+
+    def _clear_window_chrome(self) -> None:
+        gdk_window = self.get_window()
+        if gdk_window is not None and hasattr(gdk_window, "set_decorations"):
+            gdk_window.set_decorations(0)
 
     def _on_draw(self, _widget, cr: cairo.Context) -> bool:
         cr.save()
@@ -149,7 +161,7 @@ class DesktopWidget(Gtk.Window):
         width, height = self._size()
         theme = Theme(hex_to_rgb(self.host.cfg.color), self.host.cfg.transparency)
         render_widget(cr, self.kind, width, height, self.host.snap, theme, None, False)
-        return False
+        return True
 
     def _size(self) -> tuple[int, int]:
         width = self.area.get_allocated_width()
@@ -183,6 +195,8 @@ class DesktopWidget(Gtk.Window):
                 self._restore_tries = 0
                 self.host.note_position(self.kind, int(x), int(y))
             self._set_cursor("grab")
+        self.apply_layer()
+        GLib.idle_add(self.apply_layer)
         return True
 
     def _set_cursor(self, name: str) -> None:
@@ -257,31 +271,16 @@ class DesktopWidget(Gtk.Window):
         settings_item.connect("activate", lambda *_args: self.host.open_settings())
         hide_item = Gtk.MenuItem(label="Masquer ce widget")
         hide_item.connect("activate", lambda *_args: self.host.set_widget_visible(self.kind, False))
-        self.item_top = Gtk.CheckMenuItem(label="Toujours au-dessus")
-        self.item_top.connect("toggled", self._on_menu_top)
         remove_item = Gtk.MenuItem(label="Retirer tous les widgets")
         remove_item.connect("activate", lambda *_args: self._confirm_remove_all())
         for item in (
             settings_item,
             hide_item,
-            self.item_top,
             Gtk.SeparatorMenuItem(),
             remove_item,
         ):
             self.menu.append(item)
         self.menu.show_all()
-        self.menu.connect("show", lambda *_args: self.sync_menu())
-        self.sync_menu()
-
-    def _on_menu_top(self, item) -> None:
-        if self._sync:
-            return
-        self.host.set_always_on_top(item.get_active())
-
-    def sync_menu(self) -> None:
-        self._sync = True
-        self.item_top.set_active(self.host.cfg.always_on_top)
-        self._sync = False
 
     def _confirm_remove_all(self) -> None:
         dialog = Gtk.MessageDialog(
@@ -506,7 +505,8 @@ class Host:
             self.settings.sync_color()
 
     def set_transparency(self, value: float) -> None:
-        value = min(0.75, max(0.08, float(value)))
+        # 1.0 = fond entièrement transparent (alpha 0). Le contenu reste opaque.
+        value = min(1.0, max(0.0, float(value)))
         if abs(value - self.cfg.transparency) < 0.004:
             return
         self.cfg.transparency = value
@@ -523,17 +523,6 @@ class Host:
         except Exception as exc:
             sys.stderr.write(f"lecture disque: {exc}\n")
         self.redraw()
-
-    def set_always_on_top(self, enabled: bool) -> None:
-        enabled = bool(enabled)
-        self.cfg.always_on_top = enabled
-        save_config(self.cfg)
-        for window in self.windows.values():
-            if window.get_realized():
-                window.apply_layer()
-            window.sync_menu()
-        if self.settings is not None:
-            self.settings.sync_top()
 
     def remove_all(self) -> None:
         for kind, _label in WIDGETS:
@@ -668,7 +657,7 @@ class SettingsWindow(Gtk.Window):
         root.pack_start(transparency_label, False, False, 0)
 
         scale_row = Gtk.Box(spacing=12)
-        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 8, 75, 1)
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
         self.scale.set_hexpand(True)
         self.scale.set_draw_value(False)
         self.scale.set_value(round(host.cfg.transparency * 100))
@@ -683,8 +672,8 @@ class SettingsWindow(Gtk.Window):
         hint = Gtk.Label(
             label=(
                 "Fermer cette fenêtre laisse les widgets sur le bureau. "
-                "Le texte et les graphiques restent opaques. "
-                "Seul le fond de chaque widget devient transparent."
+                "Le texte, les icônes et les graphiques restent opaques. "
+                "100 % rend le fond entièrement transparent."
             )
         )
         hint.set_line_wrap(True)
@@ -701,17 +690,6 @@ class SettingsWindow(Gtk.Window):
         self.combo.set_hexpand(True)
         self.combo.connect("changed", self._on_disk)
         root.pack_start(self.combo, False, False, 0)
-
-        top_row = Gtk.Box(spacing=12)
-        self.switch = Gtk.Switch()
-        self.switch.set_valign(Gtk.Align.CENTER)
-        self.switch.set_active(host.cfg.always_on_top)
-        self.switch.connect("notify::active", self._on_top)
-        top_label = Gtk.Label(label="Toujours au-dessus des autres fenêtres")
-        top_label.set_halign(Gtk.Align.START)
-        top_row.pack_start(self.switch, False, False, 0)
-        top_row.pack_start(top_label, False, False, 0)
-        root.pack_start(top_row, False, False, 0)
 
         close = Gtk.Button(label="Fermer")
         close.set_halign(Gtk.Align.END)
@@ -781,11 +759,6 @@ class SettingsWindow(Gtk.Window):
         self.color_btn.set_rgba(rgba)
         self._sync = False
 
-    def sync_top(self) -> None:
-        self._sync = True
-        self.switch.set_active(self.host.cfg.always_on_top)
-        self._sync = False
-
     def sync_widgets(self) -> None:
         self._sync = True
         for kind, switch in self.widget_switches.items():
@@ -823,11 +796,6 @@ class SettingsWindow(Gtk.Window):
         if mount:
             self.host.set_disk(mount)
 
-    def _on_top(self, switch, _param) -> None:
-        if self._sync:
-            return
-        self.host.set_always_on_top(switch.get_active())
-
 
 def _install_icon() -> None:
     if not _ICON.is_file():
@@ -847,7 +815,7 @@ def _install_css() -> None:
     Gtk.StyleContext.add_provider_for_screen(
         Gdk.Screen.get_default(),
         _PROVIDER,
-        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        Gtk.STYLE_PROVIDER_PRIORITY_USER,
     )
 
 

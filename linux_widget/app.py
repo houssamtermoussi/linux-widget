@@ -19,10 +19,14 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
+from linux_widget.binary import BinaryRain
 from linux_widget.config import (
+    BINARY_MAX_SIZE,
+    BINARY_MIN_SIZE,
     PRESETS,
     WIDGETS,
     WidgetConfig,
+    clamp_binary_size,
     load_config,
     normalize_color,
     save_config,
@@ -83,7 +87,7 @@ class DesktopWidget(Gtk.Window):
         self.set_role("desktop-widget")
         self.set_position(Gtk.WindowPosition.NONE)
 
-        width, height = window_size(kind)
+        width, height = self.host.widget_size(kind)
         self.set_default_size(width, height)
         self.set_size_request(width, height)
 
@@ -160,15 +164,39 @@ class DesktopWidget(Gtk.Window):
         cr.restore()
         width, height = self._size()
         theme = Theme(hex_to_rgb(self.host.cfg.color), self.host.cfg.transparency)
-        render_widget(cr, self.kind, width, height, self.host.snap, theme, None, False)
+        render_widget(
+            cr,
+            self.kind,
+            width,
+            height,
+            self.host.snap,
+            theme,
+            None,
+            False,
+            binary_rain=self.host.binary_rain,
+        )
         return True
 
     def _size(self) -> tuple[int, int]:
         width = self.area.get_allocated_width()
         height = self.area.get_allocated_height()
         if width < 10 or height < 10:
-            return window_size(self.kind)
+            return self.host.widget_size(self.kind)
         return width, height
+
+    def resize_to(self, width: int, height: int) -> None:
+        self.set_size_request(width, height)
+        self.area.set_size_request(width, height)
+        geometry = Gdk.Geometry()
+        geometry.min_width = geometry.max_width = width
+        geometry.min_height = geometry.max_height = height
+        self.set_geometry_hints(
+            self.area,
+            geometry,
+            Gdk.WindowHints.MIN_SIZE | Gdk.WindowHints.MAX_SIZE,
+        )
+        self.resize(width, height)
+        self.area.queue_draw()
 
     def _on_press(self, _widget, event) -> bool:
         if event.button == 3:
@@ -307,11 +335,18 @@ class Host:
         self.cfg = load_config()
         self.sampler = Sampler()
         self.snap = self.sampler.peek(self.cfg.disk)
+        self.binary_rain = BinaryRain()
         self.windows: dict[str, DesktopWidget] = {}
         self.settings: SettingsWindow | None = None
         self._save_id = 0
+        self._binary_timer_id = 0
         self._srv: socket.socket | None = None
         self._last_error: str | None = None
+
+    def widget_size(self, kind: str) -> tuple[int, int]:
+        if kind == "binary":
+            return window_size(kind, (self.cfg.binary_width, self.cfg.binary_height))
+        return window_size(kind)
 
     def start(self) -> None:
         install_autostart()
@@ -324,8 +359,26 @@ class Host:
                 shown = True
         if not shown:
             self.open_settings()
+        self._sync_binary_timer()
         GLib.timeout_add(1000, self._tick)
         sys.stderr.write(f"widgets sur le bureau ({os.getpid()})\n")
+
+    def _sync_binary_timer(self) -> None:
+        should_run = self.cfg.widgets["binary"].visible
+        if should_run and self._binary_timer_id == 0:
+            self._binary_timer_id = GLib.timeout_add(70, self._binary_tick)
+        elif not should_run and self._binary_timer_id != 0:
+            GLib.source_remove(self._binary_timer_id)
+            self._binary_timer_id = 0
+
+    def _binary_tick(self) -> bool:
+        window = self.windows.get("binary")
+        if window is None or not window.get_visible():
+            self._binary_timer_id = 0
+            return False
+        self.binary_rain.step()
+        window.area.queue_draw()
+        return True
 
     def _tick(self) -> bool:
         try:
@@ -364,6 +417,8 @@ class Host:
             self._show_widget(kind)
         elif window is not None:
             window.hide()
+        if kind == "binary":
+            self._sync_binary_timer()
         if self.settings is not None:
             self.settings.sync_widgets()
 
@@ -412,7 +467,7 @@ class Host:
 
     def _layout(self) -> dict[str, tuple[int, int]]:
         """Deux colonnes, à l'endroit de l'ancien panneau s'il a déjà été placé."""
-        sizes = {kind: window_size(kind) for kind, _label in WIDGETS}
+        sizes = {kind: self.widget_size(kind) for kind, _label in WIDGETS}
         if self.cfg.anchor_x is not None and self.cfg.anchor_y is not None:
             monitor_x, monitor_y, monitor_w, monitor_h = self._monitor_at(
                 int(self.cfg.anchor_x) + 8,
@@ -425,17 +480,18 @@ class Host:
             start_x = monitor_x + 16
             start_y = monitor_y + 56
         gap = 8
-        left_w = max(sizes["cpu"][0], sizes["memory"][0])
+        left_w = max(sizes["cpu"][0], sizes["memory"][0], sizes["binary"][0])
         right_x = start_x + left_w + gap
         positions = {
             "cpu": (start_x, start_y),
             "memory": (start_x, start_y + sizes["cpu"][1] + gap),
+            "binary": (start_x, start_y + sizes["cpu"][1] + gap + sizes["memory"][1] + gap),
             "disk": (right_x, start_y),
             "network": (right_x, start_y + sizes["disk"][1] + gap),
         }
         cluster_w = (right_x - start_x) + max(sizes["disk"][0], sizes["network"][0])
         cluster_h = max(
-            sizes["cpu"][1] + gap + sizes["memory"][1],
+            sizes["cpu"][1] + gap + sizes["memory"][1] + gap + sizes["binary"][1],
             sizes["disk"][1] + gap + sizes["network"][1],
         )
         if start_x + cluster_w > monitor_x + monitor_w - 8:
@@ -450,7 +506,7 @@ class Host:
         screen = Gdk.Screen.get_default()
         if screen is None:
             return x, y
-        widget_w, widget_h = window_size(kind)
+        widget_w, widget_h = self.widget_size(kind)
         x = max(-widget_w + 80, min(int(x), screen.get_width() - 80))
         y = max(0, min(int(y), max(0, screen.get_height() - 48)))
         return x, y
@@ -524,6 +580,18 @@ class Host:
             sys.stderr.write(f"lecture disque: {exc}\n")
         self.redraw()
 
+    def set_binary_size(self, width: int, height: int) -> None:
+        w, h = clamp_binary_size(width, height)
+        if w == self.cfg.binary_width and h == self.cfg.binary_height:
+            return
+        self.cfg.binary_width = w
+        self.cfg.binary_height = h
+        save_config(self.cfg)
+        window = self.windows.get("binary")
+        if window is not None:
+            win_w, win_h = self.widget_size("binary")
+            window.resize_to(win_w, win_h)
+
     def remove_all(self) -> None:
         for kind, _label in WIDGETS:
             self.cfg.widgets[kind].visible = False
@@ -578,6 +646,9 @@ class Host:
             pass
 
     def quit(self) -> None:
+        if self._binary_timer_id:
+            GLib.source_remove(self._binary_timer_id)
+            self._binary_timer_id = 0
         self.flush()
         self.close_control()
         Gtk.main_quit()
@@ -691,6 +762,32 @@ class SettingsWindow(Gtk.Window):
         self.combo.connect("changed", self._on_disk)
         root.pack_start(self.combo, False, False, 0)
 
+        binary_label = Gtk.Label(label="Taille du widget Binaire (px)")
+        binary_label.set_halign(Gtk.Align.START)
+        binary_label.get_style_context().add_class("dim-label")
+        root.pack_start(binary_label, False, False, 0)
+
+        size_row = Gtk.Box(spacing=12)
+        w_label = Gtk.Label(label="Largeur")
+        self.binary_w_spin = Gtk.SpinButton.new_with_range(
+            BINARY_MIN_SIZE[0], BINARY_MAX_SIZE[0], 10
+        )
+        self.binary_w_spin.set_value(host.cfg.binary_width)
+        self.binary_w_spin.connect("value-changed", self._on_binary_size)
+
+        h_label = Gtk.Label(label="Hauteur")
+        self.binary_h_spin = Gtk.SpinButton.new_with_range(
+            BINARY_MIN_SIZE[1], BINARY_MAX_SIZE[1], 10
+        )
+        self.binary_h_spin.set_value(host.cfg.binary_height)
+        self.binary_h_spin.connect("value-changed", self._on_binary_size)
+
+        size_row.pack_start(w_label, False, False, 0)
+        size_row.pack_start(self.binary_w_spin, True, True, 0)
+        size_row.pack_start(h_label, False, False, 0)
+        size_row.pack_start(self.binary_h_spin, True, True, 0)
+        root.pack_start(size_row, False, False, 0)
+
         close = Gtk.Button(label="Fermer")
         close.set_halign(Gtk.Align.END)
         close.get_style_context().add_class("suggested-action")
@@ -795,6 +892,14 @@ class SettingsWindow(Gtk.Window):
         mount = combo.get_active_id()
         if mount:
             self.host.set_disk(mount)
+
+    def _on_binary_size(self, _spin) -> None:
+        if self._sync:
+            return
+        self.host.set_binary_size(
+            self.binary_w_spin.get_value_as_int(),
+            self.binary_h_spin.get_value_as_int(),
+        )
 
 
 def _install_icon() -> None:

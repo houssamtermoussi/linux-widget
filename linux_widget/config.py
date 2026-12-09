@@ -23,7 +23,18 @@ WIDGETS: tuple[tuple[str, str], ...] = (
     ("memory", "Mémoire"),
     ("disk", "Stockage"),
     ("network", "Réseau"),
+    ("binary", "Binaire"),
 )
+
+BINARY_DEFAULT_SIZE: tuple[int, int] = (304, 180)
+BINARY_MIN_SIZE: tuple[int, int] = (140, 100)
+BINARY_MAX_SIZE: tuple[int, int] = (1200, 900)
+
+
+def clamp_binary_size(width: int, height: int) -> tuple[int, int]:
+    w = min(BINARY_MAX_SIZE[0], max(BINARY_MIN_SIZE[0], int(width)))
+    h = min(BINARY_MAX_SIZE[1], max(BINARY_MIN_SIZE[1], int(height)))
+    return w, h
 
 
 @dataclass
@@ -47,6 +58,8 @@ class Config:
     # les anciens fichiers, mais il est toujours enregistré à False.
     always_on_top: bool = False
     disk: str = "/"
+    binary_width: int = BINARY_DEFAULT_SIZE[0]
+    binary_height: int = BINARY_DEFAULT_SIZE[1]
     widgets: dict[str, WidgetConfig] = field(default_factory=_default_widgets)
     # Ancien panneau unique : sert seulement à poser la colonne au même endroit.
     anchor_x: int | None = None
@@ -121,6 +134,16 @@ def load_config() -> Config:
     disk = data.get("disk")
     if isinstance(disk, str) and disk.startswith("/"):
         cfg.disk = disk
+    bw = data.get("binary_width")
+    bh = data.get("binary_height")
+    if bw is not None or bh is not None:
+        try:
+            cfg.binary_width, cfg.binary_height = clamp_binary_size(
+                cfg.binary_width if bw is None else int(bw),
+                cfg.binary_height if bh is None else int(bh),
+            )
+        except (TypeError, ValueError):
+            pass
     cfg.widgets = _load_widgets(data)
     for key, attr in (("x", "anchor_x"), ("y", "anchor_y")):
         raw = data.get(key)
@@ -143,6 +166,8 @@ def save_config(cfg: Config) -> None:
         "color": cfg.color,
         "always_on_top": cfg.always_on_top,
         "disk": cfg.disk,
+        "binary_width": cfg.binary_width,
+        "binary_height": cfg.binary_height,
         "widgets": {
             kind: {
                 "visible": cfg.widgets[kind].visible,

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import cairo
 
+from linux_widget.binary import BinaryRain
 from linux_widget.monitor import HISTORY, Snapshot, fmt_bytes, fmt_freq, fmt_percent, fmt_rate
 
 FONT = "Lato"
@@ -25,6 +26,7 @@ _BODIES = {
     "memory": (304, 162),
     "disk": (304, 162),
     "network": (400, 214),
+    "binary": (304, 180),
 }
 
 
@@ -84,8 +86,8 @@ def hex_to_rgb(color: str) -> tuple[float, float, float]:
     return tuple(int(text[index : index + 2], 16) / 255 for index in (0, 2, 4))  # type: ignore[return-value]
 
 
-def window_size(kind: str) -> tuple[int, int]:
-    width, height = _BODIES.get(kind, _BODIES["cpu"])
+def window_size(kind: str, body_size: tuple[int, int] | None = None) -> tuple[int, int]:
+    width, height = body_size if body_size is not None else _BODIES.get(kind, _BODIES["cpu"])
     return width + _PAD_X * 2, height + _PAD_TOP + _PAD_BOTTOM
 
 
@@ -107,12 +109,16 @@ def render_widget(
     theme: Theme,
     hover: str | None,
     show_controls: bool,
+    binary_rain: BinaryRain | None = None,
 ) -> Chrome:
     frame = chrome_for(width, height)
     if theme.alpha > 0.001:
         _shadow(cr, frame.body, _RADIUS)
     _panel(cr, frame.body, theme, _RADIUS)
-    if snap is None:
+    if kind == "binary":
+        if binary_rain is not None:
+            _draw_binary(cr, frame, binary_rain, theme)
+    elif snap is None:
         _text(
             cr,
             "Lecture des capteurs…",
@@ -130,6 +136,65 @@ def render_widget(
         _button(cr, frame.settings, "settings", hover == "settings")
         _button(cr, frame.hide, "close", hover == "hide")
     return frame
+
+
+def _draw_binary(
+    cr: cairo.Context,
+    frame: Chrome,
+    rain: BinaryRain,
+    theme: Theme,
+) -> None:
+    body = frame.body
+    pad_x = 12.0
+    pad_y = 10.0
+    inner_w = max(1.0, body.w - pad_x * 2)
+    inner_h = max(1.0, body.h - pad_y * 2)
+
+    col_w = 14.0
+    row_h = 16.0
+    cols = max(1, int(inner_w // col_w))
+    rows = max(1, int(inner_h // row_h))
+    rain.ensure_grid(cols, rows)
+
+    origin_x = body.x + (body.w - cols * col_w) / 2
+    origin_y = body.y + (body.h - rows * row_h) / 2
+
+    cr.save()
+    _rounded(cr, body, _RADIUS)
+    cr.clip()
+
+    options = cairo.FontOptions()
+    options.set_antialias(cairo.ANTIALIAS_GRAY)
+    options.set_hint_style(cairo.HINT_STYLE_SLIGHT)
+    cr.set_font_options(options)
+    cr.select_font_face("Monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    cr.set_font_size(13.0)
+    ascent, _descent, _height, _max_x, _max_y = cr.font_extents()
+
+    r, g, b = theme.accent
+    head_r = r + (1.0 - r) * 0.65
+    head_g = g + (1.0 - g) * 0.65
+    head_b = b + (1.0 - b) * 0.65
+
+    for col_idx, col in enumerate(rain.columns):
+        head_row = int(col.head)
+        start_row = max(0, head_row - col.trail)
+        end_row = min(rows - 1, head_row)
+        if start_row > end_row:
+            continue
+        x = origin_x + col_idx * col_w + 2.0
+        for row_idx in range(start_row, end_row + 1):
+            dist = head_row - row_idx
+            if dist == 0:
+                cr.set_source_rgba(head_r, head_g, head_b, 1.0)
+            else:
+                fade = max(0.0, 1.0 - dist / max(1, col.trail))
+                alpha = 0.08 + 0.78 * (fade * fade)
+                cr.set_source_rgba(r, g, b, alpha)
+            cr.move_to(x, origin_y + row_idx * row_h + ascent)
+            cr.show_text(col.bits[row_idx])
+
+    cr.restore()
 
 
 def _draw_gauge(

@@ -1,103 +1,95 @@
 <p align="center">
-  <img src="linux_widget/icons/linux-widget.png" alt="Logo de Linux Widget" width="128">
+  <img src="linux_widget/icons/linux-widget.png" alt="Linux Widget logo" width="128">
 </p>
 
 <h1 align="center">Linux Widget</h1>
 
 <p align="center">
-  Widgets de bureau pour Linux : processeur, mémoire, stockage et réseau, chacun dans sa propre fenêtre.
+  Desktop widgets for Linux: CPU, memory, storage, network, and binary rain, each in its own window.
 </p>
 
-Les widgets restent sur le bureau, sans cadre, sous les autres fenêtres. Fermer les réglages ne les retire pas. Au prochain démarrage de session, ils reviennent tout seuls.
+Widgets stay on the desktop, borderless, underneath other windows. Closing the settings window does not remove them. On your next session login, they come back automatically.
 
-## Aperçu
+## Preview
 
-<p align="center">
-  <img src="assets/widgets-transparent.png" alt="Rendu des widgets en mode transparent sur le bureau">
-</p>
+![Transparent widgets on the desktop](assets/widgets-transparent.png)
 
-<p align="center">
-  <em>Tous les widgets avec un fond transparent à 100 % : seuls le texte, les icônes et les graphiques restent affichés.</em>
-</p>
+*All widgets with 100% background transparency: only text, icons, and graphs remain visible.*
 
-<p align="center">
-  <img src="assets/transparency-comparison.png" alt="Comparaison des niveaux de transparence : 0 %, 50 % et 100 %">
-</p>
+![Transparency comparison: 0%, 50%, and 100%](assets/transparency-comparison.png)
 
-<p align="center">
-  <em>Comparaison de la transparence du fond (0 %, 50 % et 100 %) avec différents thèmes de couleur.</em>
-</p>
+*Background transparency comparison (0%, 50%, and 100%) with different accent colors.*
 
 ## Widgets
 
-| Widget | Ce qu’il affiche |
+| Widget | What it displays |
 | --- | --- |
-| **Processeur** | Charge globale, anneau, barres par cœur, nombre de cœurs et fréquence |
-| **Mémoire** | Pourcentage utilisé et volume occupé sur le total |
-| **Stockage** | Occupation du disque choisi dans les réglages |
-| **Réseau** | Débit en réception et en émission, avec un historique |
-| **Binaire** | Flux animé de `0` et `1` redimensionnable |
+| **CPU** | Overall load, ring gauge, per-core bars, core count, and frequency |
+| **Memory** | Usage percentage and used vs. total RAM |
+| **Storage** | Usage of the disk selected in settings |
+| **Network** | Download and upload speeds, with a live history graph |
+| **Binary** | Resizable animated `0` and `1` rain |
 
-## Utilisation
+## Usage
 
-- **Glisser** un widget pour le déplacer. La position est enregistrée.
-- **Survoler** un widget pour afficher les boutons réglages et masquer.
-- **Clic droit** : Réglages, Masquer ce widget, Retirer tous les widgets.
-- **Relancer** l’application alors que les widgets sont déjà là ouvre les réglages.
+- **Drag** a widget to move it. Its position is saved automatically.
+- **Hover** over a widget to reveal the settings and hide buttons.
+- **Right-click**: Settings, Hide this widget, Remove all widgets.
+- **Re-launching** the app while widgets are already running opens the settings window.
 
-Dans les réglages :
+In the settings window, you can:
 
-- afficher ou masquer chaque widget ;
-- choisir une couleur (cyan, menthe, ambre, violet, rose, bleu) ou une couleur personnalisée ;
-- régler la transparence du fond (à 100 %, le fond disparaît ; le texte, les icônes et les graphiques restent opaques) ;
-- choisir le disque affiché par le widget Stockage.
+- show or hide each widget;
+- pick an accent color (cyan, mint, amber, purple, pink, blue) or a custom color;
+- adjust background transparency (at 100%, the background disappears while text, icons, and graphs remain opaque);
+- choose which disk is displayed by the Storage widget.
 
 ## Installation
 
-Dépendances sur Debian, Ubuntu et dérivés :
+Dependencies on Debian, Ubuntu, and derivatives:
 
 ```bash
 sudo apt install python3 python3-gi python3-gi-cairo gir1.2-gtk-3.0 python3-psutil
 ```
 
-Puis, depuis ce dépôt :
+Then, from this repository:
 
 ```bash
 ./run.sh
 ```
 
-`python3-psutil` peut être remplacé par :
+`python3-psutil` can alternatively be installed with:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Si `python3-gi-cairo` manque, le programme tente de récupérer le pont Cairo tout seul. En cas d’échec, installez le paquet ci-dessus.
+If `python3-gi-cairo` is missing, the app attempts to fetch the Cairo bridge automatically. If that fails, install the package above.
 
-Le premier lancement crée une entrée de démarrage automatique dans `~/.config/autostart/linux-widget.desktop`.
+The first launch creates an autostart entry at `~/.config/autostart/linux-widget.desktop`.
 
-## Lancement
+## Running
 
 ```bash
 ./run.sh
 ```
 
-Le script pose les widgets puis se termine. Ils continuent de tourner dans un autre processus. Les messages vont dans `~/.config/linux-widget/widget.log`.
+The script places the widgets on the desktop and exits; they keep running in a separate process. Logs are written to `~/.config/linux-widget/widget.log`.
 
-Sous GNOME Wayland, la transparence passe par XWayland. Pour forcer l’autre backend :
+On GNOME Wayland, transparency uses XWayland by default. To force the native Wayland backend instead:
 
 ```bash
 LINUX_WIDGET_BACKEND=wayland ./run.sh
 ```
 
-Si aucun widget n’est activé, le démarrage avec la session ne rouvre rien. Relancer `./run.sh` ouvre les réglages pour les remettre.
+If no widgets are enabled, logging in will not reopen anything. Run `./run.sh` again to open the settings and re-enable them.
 
 ## Configuration
 
-Les réglages sont dans `~/.config/linux-widget/config.json` : couleur, transparence, disque, visibilité et position de chaque widget.
+Settings are stored in `~/.config/linux-widget/config.json`: accent color, transparency, selected disk, visibility, and position of each widget.
 
-## Prérequis
+## Requirements
 
-- Linux avec une session graphique GTK 3 (GNOME, et les environnements qui fournissent GTK 3)
+- Linux with a GTK 3 graphical session (GNOME and other GTK 3 desktop environments)
 - Python 3
 - PyGObject, GTK 3, Cairo, psutil

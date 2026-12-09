@@ -1,10 +1,10 @@
-"""Fenêtre transparente, déplaçable, avec les réglages de couleur."""
+"""Widgets séparés sur le bureau. Fermer les réglages ne les enlève pas."""
 
 from __future__ import annotations
 
-import fcntl
 import os
 import signal
+import socket
 import sys
 from pathlib import Path
 
@@ -21,15 +21,18 @@ from gi.repository import Gdk, GLib, Gtk
 
 from linux_widget.config import (
     PRESETS,
-    config_dir,
+    WIDGETS,
+    WidgetConfig,
     load_config,
     normalize_color,
     save_config,
 )
-from linux_widget.draw import WINDOW_H, WINDOW_W, Theme, geometry, hex_to_rgb, render
+from linux_widget.draw import Theme, hex_to_rgb, render_widget, window_size
 from linux_widget.monitor import Sampler, fmt_bytes, list_disks
+from linux_widget.service import acquire_lock, control_path, install_autostart, request_settings
 
 _ICON = Path(__file__).resolve().parent / "icons" / "linux-widget.png"
+_PROVIDER: Gtk.CssProvider | None = None
 
 _CSS = b"""
 #linux-widget,
@@ -48,54 +51,67 @@ def _luminance(color: str) -> float:
     return 0.2126 * red + 0.7152 * green + 0.0722 * blue
 
 
-class WidgetWindow(Gtk.Window):
-    def __init__(self) -> None:
+class DesktopWidget(Gtk.Window):
+    """Une jauge, toute seule, sans barre de titre."""
+
+    def __init__(self, host: Host, kind: str) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
-        self.set_title("Widgets système")
+        self.host = host
+        self.kind = kind
+        self._placing = False
+        self._drag_origin: tuple[float, float] | None = None
+        self._restore_tries = 0
+        self._sync = False
+        label = dict(WIDGETS)[kind]
+
+        self.set_title(label)
         self.set_name("linux-widget")
         self.set_decorated(False)
+        self.set_deletable(False)
         self.set_resizable(False)
         self.set_app_paintable(True)
         self.set_accept_focus(False)
         self.set_focus_on_map(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_role("desktop-widget")
+        self.set_position(Gtk.WindowPosition.NONE)
 
-        self.cfg = load_config()
-        self.sampler = Sampler()
-        self.snap = self.sampler.peek(self.cfg.disk)
-        self.hover: str | None = None
-        self._sync = False
-        self._placing = False
-        self._last_error: str | None = None
-        self.settings: SettingsWindow | None = None
+        width, height = window_size(kind)
+        self.set_default_size(width, height)
+        self.set_size_request(width, height)
 
         self.area = Gtk.DrawingArea()
         self.area.set_name("canvas")
         self.area.set_app_paintable(True)
-        self.area.set_size_request(WINDOW_W, WINDOW_H)
+        self.area.set_size_request(width, height)
         self.area.set_can_focus(False)
-        mask = (
+        self.area.add_events(
             Gdk.EventMask.BUTTON_PRESS_MASK
             | Gdk.EventMask.BUTTON_RELEASE_MASK
             | Gdk.EventMask.BUTTON1_MOTION_MASK
-            | Gdk.EventMask.POINTER_MOTION_MASK
-            | Gdk.EventMask.LEAVE_NOTIFY_MASK
         )
-        self.area.add_events(mask)
         self.area.connect("draw", self._on_draw)
         self.area.connect("button-press-event", self._on_press)
         self.area.connect("button-release-event", self._on_release)
-        self.area.connect("motion-notify-event", self._on_motion)
-        self.area.connect("leave-notify-event", self._on_leave)
         self.add(self.area)
+        geometry = Gdk.Geometry()
+        geometry.min_width = geometry.max_width = width
+        geometry.min_height = geometry.max_height = height
+        self.set_geometry_hints(
+            self.area,
+            geometry,
+            Gdk.WindowHints.MIN_SIZE | Gdk.WindowHints.MAX_SIZE,
+        )
 
         self.connect("realize", self._on_realize)
+        self.connect("map-event", self._on_map)
+        self.connect("show", lambda *_args: self.apply_hints())
         self.connect("screen-changed", self._on_screen)
         self.connect("configure-event", self._on_configure)
         self.connect("delete-event", self._on_delete)
-        self.connect("destroy", lambda *_args: Gtk.main_quit())
         self._on_screen()
         self._build_menu()
-        GLib.timeout_add(1000, self._tick)
 
     def _on_screen(self, *_args) -> None:
         screen = self.get_screen()
@@ -104,10 +120,25 @@ class WidgetWindow(Gtk.Window):
             self.set_visual(visual)
 
     def _on_realize(self, *_args) -> None:
-        self.set_keep_above(self.cfg.always_on_top)
-        self.stick()
+        self.apply_hints()
         self._place()
         self._set_cursor("grab")
+
+    def apply_hints(self) -> None:
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.stick()
+        self.set_urgency_hint(False)
+        self.apply_layer()
+
+    def apply_layer(self) -> None:
+        above = self.host.cfg.always_on_top
+        if above:
+            self.set_keep_below(False)
+            self.set_keep_above(True)
+        else:
+            self.set_keep_above(False)
+            self.set_keep_below(True)
 
     def _on_draw(self, _widget, cr: cairo.Context) -> bool:
         cr.save()
@@ -115,55 +146,25 @@ class WidgetWindow(Gtk.Window):
         cr.set_source_rgba(0, 0, 0, 0)
         cr.paint()
         cr.restore()
-        width = self.area.get_allocated_width()
-        height = self.area.get_allocated_height()
-        theme = Theme(hex_to_rgb(self.cfg.color), self.cfg.transparency)
-        render(cr, width, height, self.snap, theme, self.hover)
+        width, height = self._size()
+        theme = Theme(hex_to_rgb(self.host.cfg.color), self.host.cfg.transparency)
+        render_widget(cr, self.kind, width, height, self.host.snap, theme, None, False)
         return False
 
-    def _tick(self) -> bool:
-        try:
-            self.snap = self.sampler.sample(self.cfg.disk)
-        except Exception as exc:
-            message = str(exc)
-            if message != self._last_error:
-                self._last_error = message
-                sys.stderr.write(f"lecture capteurs: {message}\n")
-        else:
-            self._last_error = None
-        self.area.queue_draw()
-        return True
-
-    def _geo(self):
+    def _size(self) -> tuple[int, int]:
         width = self.area.get_allocated_width()
         height = self.area.get_allocated_height()
         if width < 10 or height < 10:
-            width, height = WINDOW_W, WINDOW_H
-        return geometry(width, height)
-
-    def _hit(self, x: float, y: float) -> str | None:
-        geo = self._geo()
-        if geo.close.contains(x, y):
-            return "close"
-        if geo.settings.contains(x, y):
-            return "settings"
-        return None
+            return window_size(self.kind)
+        return width, height
 
     def _on_press(self, _widget, event) -> bool:
         if event.button == 3:
-            self.menu.popup_at_event(event)
+            self.menu.popup_at_pointer(event)
             return True
         if event.button != 1:
             return False
-        target = self._hit(event.x, event.y)
-        if target == "settings":
-            self.open_settings()
-            return True
-        if target == "close":
-            self.destroy()
-            return True
-        # Le gestionnaire de fenêtres déplace la plaque. Ça reste fiable
-        # sous XWayland, y compris pour une fenêtre sans décoration.
+        self._drag_origin = (float(event.x_root), float(event.y_root))
         self.begin_move_drag(
             int(event.button),
             int(event.x_root),
@@ -173,25 +174,16 @@ class WidgetWindow(Gtk.Window):
         return True
 
     def _on_release(self, _widget, event) -> bool:
-        if event.button == 1:
-            self._remember_position()
-            self._set_cursor("pointer" if self._hit(event.x, event.y) else "grab")
+        origin = self._drag_origin
+        self._drag_origin = None
+        if event.button == 1 and origin is not None:
+            moved = abs(event.x_root - origin[0]) >= 4 or abs(event.y_root - origin[1]) >= 4
+            if moved:
+                x, y = self.get_position()
+                self._restore_tries = 0
+                self.host.note_position(self.kind, int(x), int(y))
+            self._set_cursor("grab")
         return True
-
-    def _on_motion(self, _widget, event) -> bool:
-        target = self._hit(event.x, event.y)
-        if target != self.hover:
-            self.hover = target
-            self.area.queue_draw()
-            self._set_cursor("pointer" if target else "grab")
-        return True
-
-    def _on_leave(self, *_args) -> bool:
-        if self.hover is not None:
-            self.hover = None
-            self.area.queue_draw()
-        self._set_cursor("grab")
-        return False
 
     def _set_cursor(self, name: str) -> None:
         gdk_window = self.area.get_window()
@@ -203,73 +195,296 @@ class WidgetWindow(Gtk.Window):
         gdk_window.set_cursor(cursor)
 
     def _place(self) -> None:
-        screen = self.get_screen()
-        screen_w = screen.get_width()
-        screen_h = screen.get_height()
-        if self.cfg.x is None or self.cfg.y is None:
-            display = Gdk.Display.get_default()
-            monitor = display.get_primary_monitor() or display.get_monitor(0)
-            bounds = monitor.get_geometry()
-            x = bounds.x + bounds.width - WINDOW_W - 28
-            y = bounds.y + 36
-        else:
-            x = self.cfg.x
-            y = self.cfg.y
-        x = max(-WINDOW_W + 120, min(int(x), screen_w - 120))
-        y = max(0, min(int(y), max(0, screen_h - 80)))
+        self.host.ensure_positions()
+        self._move_to_saved()
+
+    def _on_map(self, *_args) -> bool:
+        self._move_to_saved()
+        self.apply_hints()
+        return False
+
+    def _move_to_saved(self) -> bool:
+        state: WidgetConfig = self.host.cfg.widgets[self.kind]
+        x, y = self.host.clamp_position(self.kind, int(state.x or 0), int(state.y or 0))
         self._placing = True
-        self.move(int(x), int(y))
+        self.move(x, y)
+        GLib.idle_add(self._after_move)
+        return False
+
+    def _after_move(self) -> bool:
         self._placing = False
+        if self._drag_origin is not None:
+            return False
+        state = self.host.cfg.widgets[self.kind]
+        if state.x is None or state.y is None:
+            return False
+        x, y = self.get_position()
+        if abs(x - state.x) <= 2 and abs(y - state.y) <= 2:
+            self._restore_tries = 0
+            return False
+        if self._restore_tries >= 8:
+            return False
+        self._restore_tries += 1
+        GLib.timeout_add(40, self._move_to_saved)
+        return False
 
     def _on_configure(self, _widget, event) -> bool:
         if self._placing:
             return False
-        if self.cfg.x == event.x and self.cfg.y == event.y:
+        # Un déplacement vient du clic tenu. Le bureau, lui, ne doit pas
+        # réécrire l'emplacement : on remet le widget où il était.
+        if self._drag_origin is not None:
+            self.host.note_position(self.kind, int(event.x), int(event.y))
             return False
-        self.cfg.x = int(event.x)
-        self.cfg.y = int(event.y)
-        save_config(self.cfg)
+        state = self.host.cfg.widgets[self.kind]
+        if state.x is None or state.y is None:
+            return False
+        if abs(event.x - state.x) > 2 or abs(event.y - state.y) > 2:
+            if self._restore_tries < 8:
+                self._restore_tries += 1
+                GLib.idle_add(self._move_to_saved)
+        else:
+            self._restore_tries = 0
         return False
-
-    def _remember_position(self) -> None:
-        x, y = self.get_position()
-        self.cfg.x = int(x)
-        self.cfg.y = int(y)
-        save_config(self.cfg)
 
     def _on_delete(self, *_args) -> bool:
-        self._remember_position()
-        return False
+        # Alt+F4 ou « Quitter » du dock ne retire pas le widget.
+        return True
 
     def _build_menu(self) -> None:
         self.menu = Gtk.Menu()
         settings_item = Gtk.MenuItem(label="Réglages")
-        settings_item.connect("activate", lambda *_args: self.open_settings())
+        settings_item.connect("activate", lambda *_args: self.host.open_settings())
+        hide_item = Gtk.MenuItem(label="Masquer ce widget")
+        hide_item.connect("activate", lambda *_args: self.host.set_widget_visible(self.kind, False))
         self.item_top = Gtk.CheckMenuItem(label="Toujours au-dessus")
-        self._sync = True
-        self.item_top.set_active(self.cfg.always_on_top)
-        self._sync = False
         self.item_top.connect("toggled", self._on_menu_top)
-        quit_item = Gtk.MenuItem(label="Quitter")
-        quit_item.connect("activate", lambda *_args: self.destroy())
-        for item in (settings_item, self.item_top, quit_item):
+        remove_item = Gtk.MenuItem(label="Retirer tous les widgets")
+        remove_item.connect("activate", lambda *_args: self._confirm_remove_all())
+        for item in (
+            settings_item,
+            hide_item,
+            self.item_top,
+            Gtk.SeparatorMenuItem(),
+            remove_item,
+        ):
             self.menu.append(item)
         self.menu.show_all()
-        self.menu.connect("show", lambda *_args: self._sync_menu())
+        self.menu.connect("show", lambda *_args: self.sync_menu())
+        self.sync_menu()
 
     def _on_menu_top(self, item) -> None:
         if self._sync:
             return
-        self.set_always_on_top(item.get_active())
+        self.host.set_always_on_top(item.get_active())
 
-    def _sync_menu(self) -> None:
+    def sync_menu(self) -> None:
         self._sync = True
-        self.item_top.set_active(self.cfg.always_on_top)
+        self.item_top.set_active(self.host.cfg.always_on_top)
         self._sync = False
+
+    def _confirm_remove_all(self) -> None:
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.NONE,
+            text="Retirer tous les widgets du bureau ?",
+        )
+        dialog.format_secondary_text("Ils pourront être remis en ouvrant l'application.")
+        dialog.add_button("Annuler", Gtk.ResponseType.CANCEL)
+        remove = dialog.add_button("Retirer", Gtk.ResponseType.ACCEPT)
+        if remove is not None:
+            remove.get_style_context().add_class("destructive-action")
+        dialog.set_keep_above(True)
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.ACCEPT:
+            self.host.remove_all()
+
+
+class Host:
+    def __init__(self) -> None:
+        self.cfg = load_config()
+        self.sampler = Sampler()
+        self.snap = self.sampler.peek(self.cfg.disk)
+        self.windows: dict[str, DesktopWidget] = {}
+        self.settings: SettingsWindow | None = None
+        self._save_id = 0
+        self._srv: socket.socket | None = None
+        self._last_error: str | None = None
+
+    def start(self) -> None:
+        install_autostart()
+        self.ensure_positions()
+        self._listen()
+        shown = False
+        for kind, _label in WIDGETS:
+            if self.cfg.widgets[kind].visible:
+                self._show_widget(kind)
+                shown = True
+        if not shown:
+            self.open_settings()
+        GLib.timeout_add(1000, self._tick)
+        sys.stderr.write(f"widgets sur le bureau ({os.getpid()})\n")
+
+    def _tick(self) -> bool:
+        try:
+            self.snap = self.sampler.sample(self.cfg.disk)
+        except Exception as exc:
+            message = str(exc)
+            if message != self._last_error:
+                self._last_error = message
+                sys.stderr.write(f"lecture capteurs: {message}\n")
+        else:
+            self._last_error = None
+        for window in self.windows.values():
+            if window.get_visible():
+                window.area.queue_draw()
+        return True
+
+    def _show_widget(self, kind: str) -> DesktopWidget:
+        window = self.windows.get(kind)
+        if window is None:
+            window = DesktopWidget(self, kind)
+            self.windows[kind] = window
+        window.show_all()
+        window.apply_hints()
+        return window
+
+    def set_widget_visible(self, kind: str, visible: bool) -> None:
+        visible = bool(visible)
+        state = self.cfg.widgets[kind]
+        window = self.windows.get(kind)
+        on_screen = window is not None and window.get_visible()
+        if state.visible == visible and on_screen == visible:
+            return
+        state.visible = visible
+        save_config(self.cfg)
+        if visible:
+            self._show_widget(kind)
+        elif window is not None:
+            window.hide()
+        if self.settings is not None:
+            self.settings.sync_widgets()
+
+    def ensure_positions(self) -> None:
+        missing = [
+            kind
+            for kind, _label in WIDGETS
+            if self.cfg.widgets[kind].x is None or self.cfg.widgets[kind].y is None
+        ]
+        if not missing:
+            return
+        layout = self._layout()
+        for kind in missing:
+            self.cfg.widgets[kind].x, self.cfg.widgets[kind].y = layout[kind]
+        save_config(self.cfg)
+
+    def _monitor_box(self) -> tuple[int, int, int, int]:
+        display = Gdk.Display.get_default()
+        if display is None or display.get_n_monitors() == 0:
+            return 0, 0, 1280, 720
+        chosen = None
+        for index in range(display.get_n_monitors()):
+            monitor = display.get_monitor(index)
+            if monitor is not None and monitor.is_primary():
+                chosen = monitor
+                break
+        if chosen is None:
+            monitors = [display.get_monitor(index) for index in range(display.get_n_monitors())]
+            monitors = [monitor for monitor in monitors if monitor is not None]
+            chosen = min(monitors, key=lambda monitor: (monitor.get_geometry().x, monitor.get_geometry().y))
+        box = chosen.get_geometry()
+        return box.x, box.y, box.width, box.height
+
+    def _monitor_at(self, x: int, y: int) -> tuple[int, int, int, int]:
+        display = Gdk.Display.get_default()
+        if display is None:
+            return self._monitor_box()
+        for index in range(display.get_n_monitors()):
+            monitor = display.get_monitor(index)
+            if monitor is None:
+                continue
+            box = monitor.get_geometry()
+            if box.x <= x < box.x + box.width and box.y <= y < box.y + box.height:
+                return box.x, box.y, box.width, box.height
+        return self._monitor_box()
+
+    def _layout(self) -> dict[str, tuple[int, int]]:
+        """Deux colonnes, à l'endroit de l'ancien panneau s'il a déjà été placé."""
+        sizes = {kind: window_size(kind) for kind, _label in WIDGETS}
+        if self.cfg.anchor_x is not None and self.cfg.anchor_y is not None:
+            monitor_x, monitor_y, monitor_w, monitor_h = self._monitor_at(
+                int(self.cfg.anchor_x) + 8,
+                int(self.cfg.anchor_y) + 8,
+            )
+            start_x = max(monitor_x + 12, int(self.cfg.anchor_x))
+            start_y = max(monitor_y, int(self.cfg.anchor_y))
+        else:
+            monitor_x, monitor_y, monitor_w, monitor_h = self._monitor_box()
+            start_x = monitor_x + 16
+            start_y = monitor_y + 56
+        gap = 8
+        left_w = max(sizes["cpu"][0], sizes["memory"][0])
+        right_x = start_x + left_w + gap
+        positions = {
+            "cpu": (start_x, start_y),
+            "memory": (start_x, start_y + sizes["cpu"][1] + gap),
+            "disk": (right_x, start_y),
+            "network": (right_x, start_y + sizes["disk"][1] + gap),
+        }
+        cluster_w = (right_x - start_x) + max(sizes["disk"][0], sizes["network"][0])
+        cluster_h = max(
+            sizes["cpu"][1] + gap + sizes["memory"][1],
+            sizes["disk"][1] + gap + sizes["network"][1],
+        )
+        if start_x + cluster_w > monitor_x + monitor_w - 8:
+            shift = start_x + cluster_w - (monitor_x + monitor_w - 8)
+            positions = {kind: (x - shift, y) for kind, (x, y) in positions.items()}
+        if start_y + cluster_h > monitor_y + monitor_h - 8:
+            shift = start_y + cluster_h - (monitor_y + monitor_h - 8)
+            positions = {kind: (x, max(monitor_y, y - shift)) for kind, (x, y) in positions.items()}
+        return positions
+
+    def clamp_position(self, kind: str, x: int, y: int) -> tuple[int, int]:
+        screen = Gdk.Screen.get_default()
+        if screen is None:
+            return x, y
+        widget_w, widget_h = window_size(kind)
+        x = max(-widget_w + 80, min(int(x), screen.get_width() - 80))
+        y = max(0, min(int(y), max(0, screen.get_height() - 48)))
+        return x, y
+
+    def note_position(self, kind: str, x: int, y: int) -> None:
+        state = self.cfg.widgets[kind]
+        if state.x == x and state.y == y:
+            return
+        state.x = x
+        state.y = y
+        if self._save_id == 0:
+            self._save_id = GLib.timeout_add(250, self._flush_config)
+
+    def _flush_config(self) -> bool:
+        self._save_id = 0
+        save_config(self.cfg)
+        return False
+
+    def flush(self) -> None:
+        if self._save_id:
+            GLib.source_remove(self._save_id)
+            self._save_id = 0
+        save_config(self.cfg)
+
+    def redraw(self) -> None:
+        for window in self.windows.values():
+            if window.get_visible():
+                window.area.queue_draw()
 
     def open_settings(self) -> None:
         if self.settings is not None:
             self.settings.present()
+            self.settings.set_keep_above(True)
             return
         self.settings = SettingsWindow(self)
         self.settings.connect("destroy", self._on_settings_gone)
@@ -286,7 +501,7 @@ class WidgetWindow(Gtk.Window):
             return
         self.cfg.color = color
         save_config(self.cfg)
-        self.area.queue_draw()
+        self.redraw()
         if self.settings is not None:
             self.settings.sync_color()
 
@@ -296,7 +511,7 @@ class WidgetWindow(Gtk.Window):
             return
         self.cfg.transparency = value
         save_config(self.cfg)
-        self.area.queue_draw()
+        self.redraw()
 
     def set_disk(self, mount: str) -> None:
         if not mount or mount == self.cfg.disk:
@@ -307,33 +522,111 @@ class WidgetWindow(Gtk.Window):
             self.snap = self.sampler.peek(mount)
         except Exception as exc:
             sys.stderr.write(f"lecture disque: {exc}\n")
-        self.area.queue_draw()
+        self.redraw()
 
     def set_always_on_top(self, enabled: bool) -> None:
         enabled = bool(enabled)
         self.cfg.always_on_top = enabled
-        if self.get_realized():
-            self.set_keep_above(enabled)
         save_config(self.cfg)
-        self._sync_menu()
+        for window in self.windows.values():
+            if window.get_realized():
+                window.apply_layer()
+            window.sync_menu()
         if self.settings is not None:
             self.settings.sync_top()
 
+    def remove_all(self) -> None:
+        for kind, _label in WIDGETS:
+            self.cfg.widgets[kind].visible = False
+        self.flush()
+        self.quit()
+
+    def _listen(self) -> None:
+        path = control_path()
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(path))
+        except OSError as exc:
+            sys.stderr.write(f"réglages à distance indisponibles: {exc}\n")
+            srv.close()
+            return
+        os.chmod(path, 0o600)
+        srv.listen(2)
+        srv.setblocking(False)
+        self._srv = srv
+        GLib.io_add_watch(srv.fileno(), GLib.IO_IN, self._on_connection)
+
+    def _on_connection(self, _fd, _condition) -> bool:
+        if self._srv is None:
+            return False
+        try:
+            conn, _addr = self._srv.accept()
+        except BlockingIOError:
+            return True
+        try:
+            conn.settimeout(0.5)
+            data = conn.recv(128)
+        except OSError:
+            data = b""
+        finally:
+            conn.close()
+        if b"settings" in data:
+            self.open_settings()
+        return True
+
+    def close_control(self) -> None:
+        srv = self._srv
+        self._srv = None
+        if srv is not None:
+            srv.close()
+        try:
+            control_path().unlink()
+        except OSError:
+            pass
+
+    def quit(self) -> None:
+        self.flush()
+        self.close_control()
+        Gtk.main_quit()
+
 
 class SettingsWindow(Gtk.Window):
-    def __init__(self, app: WidgetWindow) -> None:
+    def __init__(self, host: Host) -> None:
         super().__init__(title="Réglages")
-        self.app = app
+        self.host = host
         self._sync = False
-        self.set_transient_for(app)
         self.set_resizable(False)
         self.set_keep_above(True)
-        self.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+        self.set_position(Gtk.WindowPosition.CENTER)
         self.connect("key-press-event", self._on_key)
+        self.connect("delete-event", lambda *_args: False)
 
         self.css = Gtk.CssProvider()
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         root.set_border_width(18)
+
+        desk = Gtk.Label(label="Sur le bureau")
+        desk.set_halign(Gtk.Align.START)
+        desk.get_style_context().add_class("dim-label")
+        root.pack_start(desk, False, False, 0)
+
+        self.widget_switches: dict[str, Gtk.Switch] = {}
+        for kind, label in WIDGETS:
+            row = Gtk.Box(spacing=12)
+            switch = Gtk.Switch()
+            switch.set_valign(Gtk.Align.CENTER)
+            switch.set_active(host.cfg.widgets[kind].visible)
+            switch.connect("notify::active", self._on_widget, kind)
+            name = Gtk.Label(label=label)
+            name.set_halign(Gtk.Align.START)
+            row.pack_start(switch, False, False, 0)
+            row.pack_start(name, False, False, 0)
+            root.pack_start(row, False, False, 0)
+            self.widget_switches[kind] = switch
 
         color_label = Gtk.Label(label="Couleur")
         color_label.set_halign(Gtk.Align.START)
@@ -348,18 +641,14 @@ class SettingsWindow(Gtk.Window):
         flow.set_column_spacing(8)
         flow.set_row_spacing(8)
         flow.set_hexpand(True)
-        self.swatches: list[Gtk.Button] = []
         for index, (name, color) in enumerate(PRESETS):
             button = Gtk.Button(label=name)
             button.set_name(f"swatch-{index}")
             button.set_relief(Gtk.ReliefStyle.NONE)
             button.set_size_request(128, 34)
             button.connect("clicked", self._on_preset, color)
-            button.get_style_context().add_provider(
-                self.css, Gtk.STYLE_PROVIDER_PRIORITY_USER
-            )
+            button.get_style_context().add_provider(self.css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
             flow.add(button)
-            self.swatches.append(button)
         root.pack_start(flow, False, False, 0)
 
         custom = Gtk.Box(spacing=12)
@@ -382,9 +671,9 @@ class SettingsWindow(Gtk.Window):
         self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 8, 75, 1)
         self.scale.set_hexpand(True)
         self.scale.set_draw_value(False)
-        self.scale.set_value(round(app.cfg.transparency * 100))
+        self.scale.set_value(round(host.cfg.transparency * 100))
         self.scale.connect("value-changed", self._on_transparency)
-        self.percent_label = Gtk.Label(label=f"{int(round(app.cfg.transparency * 100))} %")
+        self.percent_label = Gtk.Label(label=f"{int(round(host.cfg.transparency * 100))} %")
         self.percent_label.set_width_chars(5)
         self.percent_label.set_halign(Gtk.Align.END)
         scale_row.pack_start(self.scale, True, True, 0)
@@ -393,8 +682,9 @@ class SettingsWindow(Gtk.Window):
 
         hint = Gtk.Label(
             label=(
+                "Fermer cette fenêtre laisse les widgets sur le bureau. "
                 "Le texte et les graphiques restent opaques. "
-                "Seul le fond de la plaque devient transparent."
+                "Seul le fond de chaque widget devient transparent."
             )
         )
         hint.set_line_wrap(True)
@@ -415,7 +705,7 @@ class SettingsWindow(Gtk.Window):
         top_row = Gtk.Box(spacing=12)
         self.switch = Gtk.Switch()
         self.switch.set_valign(Gtk.Align.CENTER)
-        self.switch.set_active(app.cfg.always_on_top)
+        self.switch.set_active(host.cfg.always_on_top)
         self.switch.connect("notify::active", self._on_top)
         top_label = Gtk.Label(label="Toujours au-dessus des autres fenêtres")
         top_label.set_halign(Gtk.Align.START)
@@ -447,15 +737,15 @@ class SettingsWindow(Gtk.Window):
             self.combo.append("/", "/   ·   indisponible")
         for disk in disks:
             self.combo.append(disk.mount, f"{disk.mount}    ·    {fmt_bytes(disk.total)}")
-        if not self.combo.set_active_id(self.app.cfg.disk):
+        if not self.combo.set_active_id(self.host.cfg.disk):
             self.combo.set_active(0)
         self._sync = False
         active = self.combo.get_active_id()
-        if active and active != self.app.cfg.disk:
-            self.app.set_disk(active)
+        if active and active != self.host.cfg.disk:
+            self.host.set_disk(active)
 
     def _apply_swatch_css(self) -> None:
-        current = self.app.cfg.color.upper()
+        current = self.host.cfg.color.upper()
         chunks: list[str] = []
         for index, (_name, color) in enumerate(PRESETS):
             selected = color.upper() == current
@@ -487,17 +777,28 @@ class SettingsWindow(Gtk.Window):
         self._sync = True
         self._apply_swatch_css()
         rgba = Gdk.RGBA()
-        rgba.parse(self.app.cfg.color)
+        rgba.parse(self.host.cfg.color)
         self.color_btn.set_rgba(rgba)
         self._sync = False
 
     def sync_top(self) -> None:
         self._sync = True
-        self.switch.set_active(self.app.cfg.always_on_top)
+        self.switch.set_active(self.host.cfg.always_on_top)
         self._sync = False
 
+    def sync_widgets(self) -> None:
+        self._sync = True
+        for kind, switch in self.widget_switches.items():
+            switch.set_active(self.host.cfg.widgets[kind].visible)
+        self._sync = False
+
+    def _on_widget(self, switch, _param, kind: str) -> None:
+        if self._sync:
+            return
+        self.host.set_widget_visible(kind, switch.get_active())
+
     def _on_preset(self, _button, color: str) -> None:
-        self.app.set_color(color)
+        self.host.set_color(color)
 
     def _on_custom_color(self, button) -> None:
         if self._sync:
@@ -508,38 +809,24 @@ class SettingsWindow(Gtk.Window):
             round(rgba.green * 255),
             round(rgba.blue * 255),
         )
-        self.app.set_color(color)
+        self.host.set_color(color)
 
     def _on_transparency(self, scale) -> None:
         value = int(round(scale.get_value()))
         self.percent_label.set_text(f"{value} %")
-        self.app.set_transparency(value / 100)
+        self.host.set_transparency(value / 100)
 
     def _on_disk(self, combo) -> None:
         if self._sync:
             return
         mount = combo.get_active_id()
         if mount:
-            self.app.set_disk(mount)
+            self.host.set_disk(mount)
 
     def _on_top(self, switch, _param) -> None:
         if self._sync:
             return
-        self.app.set_always_on_top(switch.get_active())
-
-
-def _acquire_lock():
-    directory = config_dir()
-    directory.mkdir(parents=True, exist_ok=True)
-    handle = (directory / "app.lock").open("w")
-    try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        handle.close()
-        return None
-    handle.write(str(os.getpid()))
-    handle.flush()
-    return handle
+        self.host.set_always_on_top(switch.get_active())
 
 
 def _install_icon() -> None:
@@ -554,33 +841,38 @@ def _install_icon() -> None:
 
 
 def _install_css() -> None:
-    provider = Gtk.CssProvider()
-    provider.load_from_data(_CSS)
+    global _PROVIDER
+    _PROVIDER = Gtk.CssProvider()
+    _PROVIDER.load_from_data(_CSS)
     Gtk.StyleContext.add_provider_for_screen(
         Gdk.Screen.get_default(),
-        provider,
+        _PROVIDER,
         Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
     )
 
 
 def main() -> int:
-    lock = _acquire_lock()
+    lock = acquire_lock()
     if lock is None:
-        sys.stderr.write("Widgets système est déjà lancé.\n")
-        return 1
+        if "--desktop" not in sys.argv:
+            request_settings()
+        return 0
 
     GLib.set_prgname("linux-widget")
     _install_icon()
     _install_css()
-    window = WidgetWindow()
-    window._lock = lock  # type: ignore[attr-defined]
+    host = Host()
+    host._lock = lock  # type: ignore[attr-defined]
 
     def _quit(*_args) -> bool:
-        window.destroy()
+        host.quit()
         return False
 
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, _quit)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _quit)
-    window.show_all()
-    Gtk.main()
+    host.start()
+    try:
+        Gtk.main()
+    finally:
+        host.close_control()
     return 0

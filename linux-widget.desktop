@@ -2,7 +2,7 @@
 Version=1.0
 Type=Application
 Name=Widgets système
-Comment=Processeur, mémoire, stockage et trafic réseau sur le bureau
+Comment=Processeur, mémoire, stockage et réseau, chacun sur le bureau
 Exec=/home/houssam/dev/linux-widget/run.sh
 Icon=/home/houssam/dev/linux-widget/linux_widget/icons/linux-widget.png
 Terminal=false

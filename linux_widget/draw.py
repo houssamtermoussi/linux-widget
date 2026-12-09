@@ -1,4 +1,4 @@
-"""Dessin de la plaque : trois jauges et le graphe réseau."""
+"""Dessin de chaque widget, séparément, pour le poser sur le bureau."""
 
 from __future__ import annotations
 
@@ -9,18 +9,23 @@ import cairo
 
 from linux_widget.monitor import HISTORY, Snapshot, fmt_bytes, fmt_freq, fmt_percent, fmt_rate
 
-WINDOW_W = 680
-WINDOW_H = 512
-
 FONT = "Lato"
 TEXT = (0.96, 0.97, 0.99, 1.0)
 MUTED = (0.74, 0.78, 0.86, 0.82)
 UPLOAD = (0.98, 0.74, 0.38)
 
-_HEADER = 58
-_MARGIN = 16
-_GAP = 12
-_CARD_H = 176
+_RADIUS = 22
+_PAD_X = 14
+_PAD_TOP = 8
+_PAD_BOTTOM = 16
+
+# Taille du contenu, sans l'ombre autour.
+_BODIES = {
+    "cpu": (304, 180),
+    "memory": (304, 162),
+    "disk": (304, 162),
+    "network": (400, 214),
+}
 
 
 @dataclass(frozen=True)
@@ -51,12 +56,17 @@ class Rect:
 
 
 @dataclass(frozen=True)
-class Geometry:
-    panel: Rect
-    cards: tuple[Rect, Rect, Rect]
-    net: Rect
+class Chrome:
+    body: Rect
     settings: Rect
-    close: Rect
+    hide: Rect
+
+    def control_at(self, px: float, py: float) -> str | None:
+        if self.hide.contains(px, py):
+            return "hide"
+        if self.settings.contains(px, py):
+            return "settings"
+        return None
 
 
 @dataclass(frozen=True)
@@ -74,64 +84,184 @@ def hex_to_rgb(color: str) -> tuple[float, float, float]:
     return tuple(int(text[index : index + 2], 16) / 255 for index in (0, 2, 4))  # type: ignore[return-value]
 
 
-def geometry(width: float = WINDOW_W, height: float = WINDOW_H) -> Geometry:
-    panel = Rect(16, 12, width - 32, height - 28)
-    inner_x = panel.x + _MARGIN
-    inner_w = panel.w - _MARGIN * 2
-    cards_y = panel.y + _HEADER + 8
-    card_w = (inner_w - 2 * _GAP) / 3
-    cards = tuple(
-        Rect(inner_x + index * (card_w + _GAP), cards_y, card_w, _CARD_H)
-        for index in range(3)
-    )
-    net_y = cards_y + _CARD_H + _GAP
-    net = Rect(inner_x, net_y, inner_w, panel.bottom - _MARGIN - net_y)
-    button = 32
-    by = panel.y + (_HEADER - button) / 2
-    close = Rect(panel.right - _MARGIN - button, by, button, button)
-    settings = Rect(close.x - 8 - button, by, button, button)
-    return Geometry(panel, cards, net, settings, close)  # type: ignore[arg-type]
+def window_size(kind: str) -> tuple[int, int]:
+    width, height = _BODIES.get(kind, _BODIES["cpu"])
+    return width + _PAD_X * 2, height + _PAD_TOP + _PAD_BOTTOM
 
 
-def render(
+def chrome_for(width: float, height: float) -> Chrome:
+    body = Rect(_PAD_X, _PAD_TOP, max(1.0, width - _PAD_X * 2), max(1.0, height - _PAD_TOP - _PAD_BOTTOM))
+    button = 28.0
+    top = body.y + 8
+    hide = Rect(body.right - 10 - button, top, button, button)
+    settings = Rect(hide.x - 6 - button, top, button, button)
+    return Chrome(body, settings, hide)
+
+
+def render_widget(
     cr: cairo.Context,
+    kind: str,
     width: float,
     height: float,
     snap: Snapshot | None,
     theme: Theme,
     hover: str | None,
-) -> Geometry:
-    geo = geometry(width, height)
-    _shadow(cr, geo.panel, 26)
-    _panel(cr, geo.panel, theme)
-    _header(cr, geo, theme, hover)
+    show_controls: bool,
+) -> Chrome:
+    frame = chrome_for(width, height)
+    _shadow(cr, frame.body, _RADIUS)
+    _panel(cr, frame.body, theme, _RADIUS)
     if snap is None:
-        _text(cr, "Lecture des capteurs…", geo.panel.cx, geo.panel.cy, 14, MUTED, align="center")
-        return geo
-    _stat_card(
+        _text(
+            cr,
+            "Lecture des capteurs…",
+            frame.body.cx,
+            frame.body.cy - 8,
+            13,
+            MUTED,
+            align="center",
+        )
+    elif kind == "network":
+        _draw_network(cr, frame, snap, theme, show_controls)
+    else:
+        _draw_gauge(cr, frame, snap, theme, kind, show_controls)
+    if show_controls:
+        _button(cr, frame.settings, "settings", hover == "settings")
+        _button(cr, frame.hide, "close", hover == "hide")
+    return frame
+
+
+def _draw_gauge(
+    cr: cairo.Context,
+    frame: Chrome,
+    snap: Snapshot,
+    theme: Theme,
+    kind: str,
+    show_controls: bool,
+) -> None:
+    body = frame.body
+    if kind == "memory":
+        title = "Mémoire"
+        percent = snap.mem_percent
+        meta = f"{fmt_bytes(snap.mem_used)} / {fmt_bytes(snap.mem_total)}"
+        cores = None
+    elif kind == "disk":
+        title = "Stockage"
+        percent = snap.disk_percent
+        extra = snap.disk_fstype if snap.disk_mount == "/" else snap.disk_mount
+        meta = f"{fmt_bytes(snap.disk_used)} / {fmt_bytes(snap.disk_total)}"
+        if extra:
+            meta += f"  ·  {extra}"
+        cores = None
+    else:
+        title = "Processeur"
+        percent = snap.cpu
+        meta = _cpu_meta(snap)
+        cores = snap.cores
+
+    pad = 16.0
+    title_y = body.y + 12
+    title_x = body.x + pad
+    _dot(cr, title_x + 4, title_y + 7, theme.accent)
+    title_max = body.w - pad * 2 - 16
+    if show_controls:
+        title_max = max(48.0, frame.settings.x - (title_x + 16) - 8)
+    _text(
         cr,
-        geo.cards[0],
-        "Processeur",
-        snap.cpu,
-        _cpu_meta(snap),
-        theme.accent,
-        cores=snap.cores,
+        title.upper(),
+        title_x + 14,
+        title_y,
+        11,
+        MUTED,
+        bold=True,
+        spacing=0.8,
+        max_w=title_max,
     )
-    _stat_card(
+
+    bar_h = 16 if cores else 8
+    bar = Rect(body.x + pad, body.bottom - 12 - bar_h, body.w - pad * 2, bar_h)
+    meta_size = 12
+    meta_h = _font_height(cr, meta_size)
+    meta_y = bar.y - 8 - meta_h
+
+    title_h = _font_height(cr, 11, bold=True)
+    space_top = title_y + title_h + 8
+    space_bottom = meta_y - 6
+    available = max(36.0, space_bottom - space_top)
+    radius = min(32.0, max(22.0, (available - 4) / 2))
+    cx = body.x + pad + radius
+    cy = space_top + available / 2
+    cy = max(space_top + radius, min(cy, space_bottom - radius))
+    _ring(cr, cx, cy, radius, 7, max(0.0, min(100.0, percent)) / 100, theme.accent)
+
+    value_size = 30 if body.w >= 280 else 26
+    value_h = _font_height(cr, value_size, bold=True)
+    value_x = cx + radius + 14
+    _text(
         cr,
-        geo.cards[1],
-        "Mémoire",
-        snap.mem_percent,
-        f"{fmt_bytes(snap.mem_used)} / {fmt_bytes(snap.mem_total)}",
-        theme.accent,
+        fmt_percent(percent),
+        value_x,
+        cy - value_h / 2,
+        value_size,
+        TEXT,
+        bold=True,
+        max_w=body.right - pad - value_x,
     )
-    disk_extra = snap.disk_fstype if snap.disk_mount == "/" else snap.disk_mount
-    disk_meta = f"{fmt_bytes(snap.disk_used)} / {fmt_bytes(snap.disk_total)}"
-    if disk_extra:
-        disk_meta += f"  ·  {disk_extra}"
-    _stat_card(cr, geo.cards[2], "Stockage", snap.disk_percent, disk_meta, theme.accent)
-    _network(cr, geo.net, snap, theme)
-    return geo
+    _text(cr, meta, body.x + pad, meta_y, meta_size, MUTED, max_w=body.w - pad * 2)
+    if cores:
+        _cores(cr, bar, cores, theme.accent)
+    else:
+        _meter(cr, bar, max(0.0, min(100.0, percent)) / 100, theme.accent)
+
+
+def _draw_network(
+    cr: cairo.Context,
+    frame: Chrome,
+    snap: Snapshot,
+    theme: Theme,
+    show_controls: bool,
+) -> None:
+    body = frame.body
+    pad = 16.0
+    title_y = body.y + 14
+    _dot(cr, body.x + pad + 4, title_y + 7, theme.accent)
+    _text(
+        cr,
+        "RÉSEAU",
+        body.x + pad + 14,
+        title_y,
+        11,
+        MUTED,
+        bold=True,
+        spacing=0.8,
+    )
+    if not show_controls:
+        iface = snap.iface or "toutes les interfaces"
+        _text(
+            cr,
+            iface,
+            body.right - pad,
+            title_y,
+            12,
+            MUTED,
+            align="right",
+            max_w=body.w * 0.46,
+        )
+
+    down = fmt_rate(snap.rx_bps)
+    up = fmt_rate(snap.tx_bps)
+    y = body.y + 40
+    _chevron(cr, body.x + pad + 4, y + 8, 1, (*theme.accent, 1))
+    width, _height = _text(cr, down, body.x + pad + 16, y, 15, (*theme.accent, 1), bold=True)
+    _text(cr, "réception", body.x + pad + 16 + width + 8, y + 2, 12, MUTED)
+
+    upload_x = body.x + body.w * 0.52
+    _chevron(cr, upload_x + 4, y + 8, -1, (*UPLOAD, 1))
+    width, _height = _text(cr, up, upload_x + 16, y, 15, (*UPLOAD, 1), bold=True)
+    _text(cr, "émission", upload_x + 16 + width + 8, y + 2, 12, MUTED, max_w=body.right - pad - (upload_x + 16 + width + 8))
+
+    graph = Rect(body.x + pad, body.y + 72, body.w - pad * 2, body.h - 86)
+    _graph(cr, graph, snap.rx_hist, snap.tx_hist, theme.accent)
 
 
 def _cpu_meta(snap: Snapshot) -> str:
@@ -144,6 +274,12 @@ def _cpu_meta(snap: Snapshot) -> str:
     if snap.freq_mhz:
         label += f"  ·  {fmt_freq(snap.freq_mhz)}"
     return label
+
+
+def _dot(cr: cairo.Context, x: float, y: float, rgb: tuple[float, float, float]) -> None:
+    cr.arc(x, y, 4.5, 0, math.tau)
+    cr.set_source_rgba(*rgb, 1)
+    cr.fill()
 
 
 def _shadow(cr: cairo.Context, rect: Rect, radius: float) -> None:
@@ -162,42 +298,28 @@ def _shadow(cr: cairo.Context, rect: Rect, radius: float) -> None:
     cr.restore()
 
 
-def _panel(cr: cairo.Context, rect: Rect, theme: Theme) -> None:
+def _panel(cr: cairo.Context, rect: Rect, theme: Theme, radius: float) -> None:
     tint = 0.11
     base = (0.055, 0.062, 0.085)
     rgb = tuple(channel * (1 - tint) + accent * tint for channel, accent in zip(base, theme.accent))
-    _rounded(cr, rect, 26)
+    _rounded(cr, rect, radius)
     cr.set_source_rgba(*rgb, theme.alpha)
     cr.fill()
 
     cr.save()
-    _rounded(cr, rect, 26)
+    _rounded(cr, rect, radius)
     cr.clip()
-    sheen = cairo.LinearGradient(rect.x, rect.y, rect.x, rect.y + 110)
+    sheen = cairo.LinearGradient(rect.x, rect.y, rect.x, rect.y + 90)
     sheen.add_color_stop_rgba(0, 1, 1, 1, 0.07)
     sheen.add_color_stop_rgba(1, 1, 1, 1, 0)
     cr.set_source(sheen)
     cr.paint()
     cr.restore()
 
-    _rounded(cr, rect, 26)
+    _rounded(cr, rect, radius)
     cr.set_source_rgba(1, 1, 1, 0.14)
     cr.set_line_width(1)
     cr.stroke()
-
-
-def _header(cr: cairo.Context, geo: Geometry, theme: Theme, hover: str | None) -> None:
-    cy = geo.panel.y + _HEADER / 2
-    dot_x = geo.panel.x + 26
-    cr.arc(dot_x, cy, 5, 0, math.tau)
-    cr.set_source_rgba(*theme.accent, 1)
-    cr.fill()
-
-    _height = _font_height(cr, 17, bold=True)
-    _text(cr, "Système", dot_x + 14, cy - _height / 2, 17, TEXT, bold=True)
-
-    _button(cr, geo.settings, "settings", hover == "settings")
-    _button(cr, geo.close, "close", hover == "close")
 
 
 def _button(cr: cairo.Context, rect: Rect, kind: str, hot: bool) -> None:
@@ -242,117 +364,6 @@ def _icon_sliders(cr: cairo.Context, cx: float, cy: float, color: tuple[float, f
         cr.arc(cx + knob, y, 2.0, 0, math.tau)
         cr.fill()
     cr.restore()
-
-
-def _stat_card(
-    cr: cairo.Context,
-    rect: Rect,
-    title: str,
-    percent: float,
-    meta: str,
-    accent: tuple[float, float, float],
-    cores: list[float] | None = None,
-) -> None:
-    _card(cr, rect)
-    pad = 14
-    _text(
-        cr,
-        title.upper(),
-        rect.x + pad,
-        rect.y + 12,
-        11,
-        MUTED,
-        bold=True,
-        spacing=0.8,
-        max_w=rect.w - pad * 2,
-    )
-
-    radius = 28
-    cx = rect.x + pad + radius
-    cy = rect.y + 72
-    _ring(cr, cx, cy, radius, 6.5, max(0.0, min(100.0, percent)) / 100, accent)
-
-    height = _font_height(cr, 28, bold=True)
-    percent_x = cx + radius + 12
-    _text(
-        cr,
-        fmt_percent(percent),
-        percent_x,
-        cy - height / 2,
-        28,
-        TEXT,
-        bold=True,
-        max_w=rect.right - pad - percent_x,
-    )
-
-    bar_h = 18 if cores else 10
-    bar = Rect(rect.x + pad, rect.bottom - 14 - bar_h, rect.w - pad * 2, bar_h)
-    meta_size = 12
-    meta_h = _font_height(cr, meta_size)
-    _text(
-        cr,
-        meta,
-        rect.x + pad,
-        bar.y - 8 - meta_h,
-        meta_size,
-        MUTED,
-        max_w=rect.w - pad * 2,
-    )
-    if cores:
-        _cores(cr, bar, cores, accent)
-    else:
-        _meter(cr, bar, max(0.0, min(100.0, percent)) / 100, accent)
-
-
-def _card(cr: cairo.Context, rect: Rect) -> None:
-    _rounded(cr, rect, 18)
-    cr.set_source_rgba(1, 1, 1, 0.045)
-    cr.fill()
-    _rounded(cr, rect, 18)
-    cr.set_source_rgba(1, 1, 1, 0.06)
-    cr.set_line_width(1)
-    cr.stroke()
-
-
-def _network(cr: cairo.Context, rect: Rect, snap: Snapshot, theme: Theme) -> None:
-    _card(cr, rect)
-    pad = 16
-    _text(
-        cr,
-        "RÉSEAU",
-        rect.x + pad,
-        rect.y + 14,
-        11,
-        MUTED,
-        bold=True,
-        spacing=0.8,
-    )
-    iface = snap.iface or "toutes les interfaces"
-    _text(
-        cr,
-        iface,
-        rect.right - pad,
-        rect.y + 14,
-        12,
-        MUTED,
-        align="right",
-        max_w=rect.w * 0.45,
-    )
-
-    down = fmt_rate(snap.rx_bps)
-    up = fmt_rate(snap.tx_bps)
-    y = rect.y + 40
-    _chevron(cr, rect.x + pad + 4, y + 8, 1, (*theme.accent, 1))
-    width, _height = _text(cr, down, rect.x + pad + 16, y, 15, (*theme.accent, 1), bold=True)
-    _text(cr, "réception", rect.x + pad + 16 + width + 8, y + 2, 12, MUTED)
-
-    upload_x = rect.x + rect.w * 0.52
-    _chevron(cr, upload_x + 4, y + 8, -1, (*UPLOAD, 1))
-    width, _height = _text(cr, up, upload_x + 16, y, 15, (*UPLOAD, 1), bold=True)
-    _text(cr, "émission", upload_x + 16 + width + 8, y + 2, 12, MUTED)
-
-    graph = Rect(rect.x + pad, rect.y + 72, rect.w - pad * 2, rect.h - 88)
-    _graph(cr, graph, snap.rx_hist, snap.tx_hist, theme.accent)
 
 
 def _graph(

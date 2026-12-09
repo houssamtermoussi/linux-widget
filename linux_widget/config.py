@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_COLOR = "#3EE0E8"
@@ -17,6 +17,25 @@ PRESETS: tuple[tuple[str, str], ...] = (
     ("Bleu", "#60A5FA"),
 )
 
+# Chaque entrée est un widget indépendant sur le bureau.
+WIDGETS: tuple[tuple[str, str], ...] = (
+    ("cpu", "Processeur"),
+    ("memory", "Mémoire"),
+    ("disk", "Stockage"),
+    ("network", "Réseau"),
+)
+
+
+@dataclass
+class WidgetConfig:
+    visible: bool = True
+    x: int | None = None
+    y: int | None = None
+
+
+def _default_widgets() -> dict[str, WidgetConfig]:
+    return {kind: WidgetConfig() for kind, _label in WIDGETS}
+
 
 @dataclass
 class Config:
@@ -24,8 +43,10 @@ class Config:
     color: str = DEFAULT_COLOR
     always_on_top: bool = True
     disk: str = "/"
-    x: int | None = None
-    y: int | None = None
+    widgets: dict[str, WidgetConfig] = field(default_factory=_default_widgets)
+    # Ancien panneau unique : sert seulement à poser la colonne au même endroit.
+    anchor_x: int | None = None
+    anchor_y: int | None = None
 
 
 def config_dir() -> Path:
@@ -45,6 +66,28 @@ def normalize_color(value: str) -> str:
     ):
         return text.upper()
     return DEFAULT_COLOR
+
+
+def _load_widgets(data: dict) -> dict[str, WidgetConfig]:
+    widgets = _default_widgets()
+    raw = data.get("widgets")
+    if not isinstance(raw, dict):
+        return widgets
+    for kind, _label in WIDGETS:
+        item = raw.get(kind)
+        if not isinstance(item, dict):
+            continue
+        if "visible" in item:
+            widgets[kind].visible = bool(item["visible"])
+        for key in ("x", "y"):
+            value = item.get(key)
+            if value is None:
+                continue
+            try:
+                setattr(widgets[kind], key, int(value))
+            except (TypeError, ValueError):
+                pass
+    return widgets
 
 
 def load_config() -> Config:
@@ -73,12 +116,13 @@ def load_config() -> Config:
     disk = data.get("disk")
     if isinstance(disk, str) and disk.startswith("/"):
         cfg.disk = disk
-    for key in ("x", "y"):
+    cfg.widgets = _load_widgets(data)
+    for key, attr in (("x", "anchor_x"), ("y", "anchor_y")):
         raw = data.get(key)
         if raw is None:
             continue
         try:
-            setattr(cfg, key, int(raw))
+            setattr(cfg, attr, int(raw))
         except (TypeError, ValueError):
             pass
     return cfg
@@ -92,8 +136,14 @@ def save_config(cfg: Config) -> None:
         "color": cfg.color,
         "always_on_top": cfg.always_on_top,
         "disk": cfg.disk,
-        "x": cfg.x,
-        "y": cfg.y,
+        "widgets": {
+            kind: {
+                "visible": cfg.widgets[kind].visible,
+                "x": cfg.widgets[kind].x,
+                "y": cfg.widgets[kind].y,
+            }
+            for kind, _label in WIDGETS
+        },
     }
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

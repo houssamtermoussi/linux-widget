@@ -6,6 +6,7 @@ import fcntl
 import os
 import signal
 import sys
+from pathlib import Path
 
 from linux_widget.bootstrap import ensure_cairo_bridge
 
@@ -27,6 +28,8 @@ from linux_widget.config import (
 )
 from linux_widget.draw import WINDOW_H, WINDOW_W, Theme, geometry, hex_to_rgb, render
 from linux_widget.monitor import Sampler, fmt_bytes, list_disks
+
+_ICON = Path(__file__).resolve().parent / "icons" / "linux-widget.png"
 
 _CSS = b"""
 #linux-widget,
@@ -50,7 +53,6 @@ class WidgetWindow(Gtk.Window):
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self.set_title("Widgets système")
         self.set_name("linux-widget")
-        self.set_icon_name("utilities-system-monitor")
         self.set_decorated(False)
         self.set_resizable(False)
         self.set_app_paintable(True)
@@ -327,7 +329,6 @@ class SettingsWindow(Gtk.Window):
         self.set_resizable(False)
         self.set_keep_above(True)
         self.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
-        self.set_icon_name("utilities-system-monitor")
         self.connect("key-press-event", self._on_key)
 
         self.css = Gtk.CssProvider()
@@ -541,6 +542,17 @@ def _acquire_lock():
     return handle
 
 
+def _install_icon() -> None:
+    if not _ICON.is_file():
+        Gtk.Window.set_default_icon_name("utilities-system-monitor")
+        return
+    try:
+        if not Gtk.Window.set_default_icon_from_file(str(_ICON)):
+            Gtk.Window.set_default_icon_name("utilities-system-monitor")
+    except Exception:
+        Gtk.Window.set_default_icon_name("utilities-system-monitor")
+
+
 def _install_css() -> None:
     provider = Gtk.CssProvider()
     provider.load_from_data(_CSS)
@@ -558,6 +570,7 @@ def main() -> int:
         return 1
 
     GLib.set_prgname("linux-widget")
+    _install_icon()
     _install_css()
     window = WidgetWindow()
     window._lock = lock  # type: ignore[attr-defined]

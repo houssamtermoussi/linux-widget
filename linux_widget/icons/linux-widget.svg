@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7EB6FF"/>
+      <stop offset="1" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="256" y1="156" x2="256" y2="292" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1E3A8A"/>
+      <stop offset="1" stop-color="#0F2160"/>
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="none" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="3"/>
+  <rect x="112" y="124" width="288" height="204" rx="30" fill="#F4F8FF"/>
+  <rect x="136" y="148" width="240" height="140" rx="16" fill="url(#screen)"/>
+  <polyline points="158,228 196,228 220,184 252,260 284,196 312,228 354,228" fill="none" stroke="#93C5FD" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="232" y="328" width="48" height="22" fill="#F4F8FF"/>
+  <rect x="184" y="344" width="144" height="20" rx="10" fill="#F4F8FF"/>
+</svg>

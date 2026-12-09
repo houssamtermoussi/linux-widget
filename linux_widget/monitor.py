@@ -147,7 +147,8 @@ def _usage(mount: str, fstype: str) -> DiskInfo | None:
 
 def default_iface() -> str | None:
     try:
-        lines = open("/proc/net/route", encoding="ascii").read().splitlines()[1:]
+        with open("/proc/net/route", encoding="ascii") as handle:
+            lines = handle.read().splitlines()[1:]
     except OSError:
         return None
     for line in lines:
@@ -166,30 +167,25 @@ class Sampler:
         self.rx_hist: deque[float] = deque(maxlen=HISTORY)
         self.tx_hist: deque[float] = deque(maxlen=HISTORY)
 
-        self.iface, self._rx, self._tx = self._read_net()
+        iface0, rx0, tx0 = self._read_net()
         started = time.monotonic()
         cores = psutil.cpu_percent(interval=0.25, percpu=True) or [0.0]
         now = time.monotonic()
         iface, rx, tx = self._read_net()
         dt = max(now - started, 0.05)
-        self.iface = iface
+        self.iface = iface or iface0
         self._rx, self._tx = rx, tx
         self._t = now
         self.cores = [float(value) for value in cores]
         self.cpu = sum(self.cores) / len(self.cores)
-        self.rx_bps = max(0.0, (rx - self._rx) / dt) if False else max(0.0, 0.0)
-        # Le premier intervalle CPU a déjà consommé le temps : on mesure le
-        # débit sur cette même fenêtre, avec les compteurs pris avant/après.
-        # `_rx` vient d'être écrasé, donc on recalcule proprement ci-dessous.
-        self.rx_bps = 0.0
-        self.tx_bps = 0.0
-        self._seed_net(started, now)
+        self.rx_bps = max(0.0, (rx - rx0) / dt)
+        self.tx_bps = max(0.0, (tx - tx0) / dt)
+        self.rx_hist.append(self.rx_bps)
+        self.tx_hist.append(self.tx_bps)
 
-    def _seed_net(self, started: float, now: float) -> None:
-        # Relecture impossible du compteur passé : l'init a stocké la fin.
-        # Le premier point utile arrive au tick suivant (1 s). On laisse
-        # l'historique vide pour ne pas dessiner un faux zéro prolongé.
-        del started, now
+    def peek(self, disk_mount: str) -> Snapshot:
+        """Instantané sans faire avancer les compteurs."""
+        return self._build(disk_mount)
 
     def sample(self, disk_mount: str) -> Snapshot:
         cores = psutil.cpu_percent(interval=None, percpu=True)
@@ -208,6 +204,9 @@ class Sampler:
         self.rx_hist.append(self.rx_bps)
         self.tx_hist.append(self.tx_bps)
 
+        return self._build(disk_mount)
+
+    def _build(self, disk_mount: str) -> Snapshot:
         memory = psutil.virtual_memory()
         disk = read_disk(disk_mount)
         freq = _freq()

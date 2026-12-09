@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Widgets système
+Comment=Processeur, mémoire, stockage et trafic réseau sur le bureau
+Exec=/home/houssam/dev/linux-widget/run.sh
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=widget;cpu;ram;disque;réseau;
+StartupNotify=false
+StartupWMClass=linux-widget

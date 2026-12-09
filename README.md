@@ -10,6 +10,24 @@
 
 Les widgets restent sur le bureau, sans cadre, sous les autres fenêtres. Fermer les réglages ne les retire pas. Au prochain démarrage de session, ils reviennent tout seuls.
 
+## Aperçu
+
+<p align="center">
+  <img src="assets/widgets-transparent.png" alt="Rendu des widgets en mode transparent sur le bureau">
+</p>
+
+<p align="center">
+  <em>Tous les widgets avec un fond transparent à 100 % : seuls le texte, les icônes et les graphiques restent affichés.</em>
+</p>
+
+<p align="center">
+  <img src="assets/transparency-comparison.png" alt="Comparaison des niveaux de transparence : 0 %, 50 % et 100 %">
+</p>
+
+<p align="center">
+  <em>Comparaison de la transparence du fond (0 %, 50 % et 100 %) avec différents thèmes de couleur.</em>
+</p>
+
 ## Widgets
 
 | Widget | Ce qu’il affiche |
@@ -18,6 +36,7 @@ Les widgets restent sur le bureau, sans cadre, sous les autres fenêtres. Fermer
 | **Mémoire** | Pourcentage utilisé et volume occupé sur le total |
 | **Stockage** | Occupation du disque choisi dans les réglages |
 | **Réseau** | Débit en réception et en émission, avec un historique |
+| **Binaire** | Flux animé de `0` et `1` redimensionnable |
 
 ## Utilisation
 
